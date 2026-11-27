@@ -1,0 +1,138 @@
+rules_version = '2';
+
+// MLT Pathshala — Firebase Storage Security Rules
+// ---------------------------------------------------------------------------
+// Principles:
+//  * NO public reads anywhere. Every read requires Firebase Authentication.
+//  * Protected PDFs are NEVER served from a permanent public URL. The
+//    Android app must request a short-lived signed/download URL through a
+//    Cloud Function or the Firebase SDK for an authenticated, authorised
+//    user, open the file ONLY inside the app (app-private storage +
+//    FLAG_SECURE viewer), and never copy it to public device storage.
+//    See docs/SECURITY.md for the full protected-PDF flow.
+//  * Storage rules CAN call Firestore (firestore.get) to check enrollments.
+//    That is how course-gated files are authorised here.
+//  * Enrollment doc id convention (must match firestore.rules):
+//      enrollments/{userId}_{courseId}
+//  * Storage objects that gate on a course MUST carry custom metadata
+//    `courseId` (set by the admin upload flow) and, for free content,
+//    `isFree=true`. Admin uploads set this metadata; objects uploaded
+//    without it are unreadable to students (fail closed).
+//  * Writes are admin-only except a user's own profile image.
+//  * File-size caps are enforced here as a backstop; the admin dashboard
+//    must also validate size/type before upload.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    // Active-enrollment check via Firestore (same rule as firestore.rules).
+    function hasActiveEnrollment(courseId) {
+      return courseId != null && courseId != ''
+        && firestore.exists(/databases/(default)/documents/enrollments/$(request.auth.uid + '_' + courseId))
+        && firestore.get(/databases/(default)/documents/enrollments/$(request.auth.uid + '_' + courseId)).data.status == 'active'
+        && firestore.get(/databases/(default)/documents/enrollments/$(request.auth.uid + '_' + courseId)).data.expiresAt > request.time;
+    }
+    function isFreeFile() {
+      return resource.metadata.get('isFree', 'false') == 'true';
+    }
+    function courseIdOf() {
+      return resource.metadata.get('courseId', '');
+    }
+
+    // ---------- Protected notes (in-app only, no download) ----------
+    // Path: protected/{subjectId}/{file}  or  protected/notes/{file}
+    // Read: admin, OR signed-in user with a free file, OR an active
+    // enrollment in the file's course. The Android app must still open
+    // these ONLY in its FLAG_SECURE viewer and keep them in app-private
+    // storage; these rules authorise the *bytes*, the app enforces the
+    // *handling*. Max 50 MB per protected note.
+    match /protected/{allPaths=**} {
+      allow read: if isAdmin()
+        || (isSignedIn() && (isFreeFile() || hasActiveEnrollment(courseIdOf())));
+      allow write: if isAdmin()
+        && request.resource.size < 50 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/.*');
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Downloadable books & exam papers ----------
+    // Path: downloadable/books/{file}, downloadable/papers/{file}
+    // Any signed-in student may download these (they are the explicitly
+    // downloadable category chosen by the admin at upload time). The
+    // Firestore metadata doc (books/papers) still gates *discovery*;
+    // this rule gates the bytes. Max 100 MB.
+    match /downloadable/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin()
+        && request.resource.size < 100 * 1024 * 1024
+        && request.resource.contentType.matches('application/pdf|image/.*');
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Question images ----------
+    // Path: question-images/{questionId}/{file}
+    // Admin writes; any signed-in student may read (images are shown
+    // inside a question the student is authorised to attempt — question
+    // delivery itself is via getQuizQuestions; do not link these images
+    // from anywhere else). Max 10 MB, images only.
+    match /question-images/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin()
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Paid course content (videos / PDFs inside a course) ----------
+    // Path: course-content/{courseId}/{file}
+    // Read: admin, OR signed-in user with an active enrollment in that
+    // course (courseId taken from the object path segment — not from
+    // metadata, so it cannot be spoofed by a re-uploaded object).
+    // Free preview material for a course must live under protected/ with
+    // isFree=true instead — do not put free files here.
+    match /course-content/{courseId}/{allPaths=**} {
+      allow read: if isAdmin()
+        || (isSignedIn() && hasActiveEnrollment(courseId));
+      allow write: if isAdmin()
+        && request.resource.size < 500 * 1024 * 1024;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Profile images ----------
+    // Path: profile-images/{uid}/{file} — owner only (read + write).
+    // Admins may read (e.g. student management) but not overwrite a
+    // student's photo from the client; use the Admin SDK for that.
+    match /profile-images/{userId}/{allPaths=**} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow write: if isOwner(userId)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
+    // ---------- Course thumbnails / banners (public catalogue images) ----------
+    // Path: course-thumbnails/{file} — readable by signed-in users so
+    // course cards render; writable by admins only.
+    match /course-thumbnails/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin()
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Deny everything else by default ----------
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

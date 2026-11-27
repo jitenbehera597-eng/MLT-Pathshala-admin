@@ -1,0 +1,235 @@
+rules_version = '2';
+
+// MLT Pathshala — Cloud Firestore Security Rules
+// ---------------------------------------------------------------------------
+// Principles:
+//  * Deny by default. Every collection below is allow-listed explicitly.
+//  * Admin = Firebase Auth custom claim `admin == true`
+//    (set ONLY by the setAdminClaim Cloud Function or from the Firebase
+//    Console / Admin SDK — never from a client, never from frontend code).
+//  * Students can read/write ONLY their own user document and their own
+//    attempts / bookmarks / FCM tokens.
+//  * Paid content is NEVER unlocked by a client flag. Enrollments and
+//    payments are created/updated ONLY by Cloud Functions using the Admin
+//    SDK (which bypasses these rules) after server-side Razorpay
+//    verification. Clients have NO create/update access to those
+//    collections.
+//  * Questions: direct client reads are deliberately narrow (single-doc
+//    get of a published question, e.g. for review of a question the user
+//    already attempted). Bulk question delivery MUST go through the
+//    getQuizQuestions callable (functions/src/index.ts), which returns at
+//    most 50 shuffled questions for one subject/chapter. Firestore rules
+//    CANNOT enforce a result-count limit on a list query, so a list query
+//    against /questions is NOT allowed here — that is a documented
+//    limitation, see docs/SECURITY.md. The Android app must not query
+//    /questions directly for a test.
+//
+// Enrollment document ID convention (used by these rules AND by Storage
+// rules AND by the Cloud Functions — do not change it):
+//   enrollments/{userId}_{courseId}        e.g. enrollments/abc123_courseXYZ
+// An enrollment is "active" when:
+//   status == "active" AND expiresAt (Timestamp) > request.time
+//   (free / lifetime courses use expiresAt far in the future or
+//    durationDays == 0 -> functions write expiresAt = 2099-01-01).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.admin == true;
+    }
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    // Active enrollment for the calling user in the given course.
+    function hasActiveEnrollment(courseId) {
+      return courseId != null && courseId != ''
+        && exists(/databases/$(database)/documents/enrollments/$(request.auth.uid + '_' + courseId))
+        && get(/databases/$(database)/documents/enrollments/$(request.auth.uid + '_' + courseId)).data.status == 'active'
+        && get(/databases/$(database)/documents/enrollments/$(request.auth.uid + '_' + courseId)).data.expiresAt > request.time;
+    }
+    // A document is readable as "public catalogue" content.
+    function isPublished() {
+      return resource.data.get('published', false) == true;
+    }
+
+    // ---------- Users ----------
+    // One document per student: users/{uid}. The uid MUST equal the Auth uid.
+    // A student may create/update only their own profile, and may NEVER set
+    // admin/role fields on themselves (those are set only by setAdminClaim /
+    // the Admin SDK). Admins may read/update any profile (e.g. to suspend
+    // access); only the Admin SDK / Functions may delete a user doc.
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && !('admin' in request.resource.data)
+        && !('role' in request.resource.data)
+        && !('isAdmin' in request.resource.data);
+      allow update: if (isOwner(userId)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['admin', 'role', 'isAdmin', 'uid']))
+        || isAdmin();
+      allow delete: if false; // Admin SDK only.
+
+      // Bookmarks: private per-user subcollection.
+      match /bookmarks/{questionId} {
+        allow read, write: if isOwner(userId);
+      }
+      // FCM tokens registered by the student's own device.
+      match /fcmTokens/{tokenId} {
+        allow read, write: if isOwner(userId);
+      }
+    }
+
+    // ---------- Catalogue: subjects / chapters / topics ----------
+    // Published items are readable by any signed-in student. Drafts
+    // (published == false / missing) are visible only to admins.
+    // Only admins may create/update/delete catalogue content.
+    match /subjects/{subjectId} {
+      allow read: if isAdmin() || (isSignedIn() && isPublished());
+      allow write: if isAdmin();
+
+      match /chapters/{chapterId} {
+        allow read: if isAdmin() || (isSignedIn() && isPublished());
+        allow write: if isAdmin();
+
+        match /topics/{topicId} {
+          allow read: if isAdmin() || (isSignedIn() && isPublished());
+          allow write: if isAdmin();
+        }
+      }
+    }
+    // Flat chapters/topics collections (if the app uses flat rather than
+    // nested paths) — same rule, kept in sync with the nested form above.
+    match /chapters/{chapterId} {
+      allow read: if isAdmin() || (isSignedIn() && isPublished());
+      allow write: if isAdmin();
+    }
+    match /topics/{topicId} {
+      allow read: if isAdmin() || (isSignedIn() && isPublished());
+      allow write: if isAdmin();
+    }
+
+    // ---------- Notes / books / exam papers (metadata documents) ----------
+    // The Firestore document is METADATA only (title, subject, storagePath,
+    // isProtected, isFree, courseId, ...). The PDF bytes live in Storage
+    // and are guarded separately by storage.rules.
+    // A protected note is readable only when it is free, or the student
+    // holds an active enrollment in its courseId. A downloadable book /
+    // paper (isProtected == false) that is published is readable by any
+    // signed-in student. Unpublished items: admins only.
+    function canReadNote() {
+      return isAdmin()
+        || (isSignedIn() && isPublished()
+            && (resource.data.get('isProtected', false) == false
+                || resource.data.get('isFree', false) == true
+                || hasActiveEnrollment(resource.data.get('courseId', ''))));
+    }
+    match /notes/{noteId} {
+      allow read: if canReadNote();
+      allow write: if isAdmin();
+    }
+    match /books/{bookId} {
+      allow read: if canReadNote();
+      allow write: if isAdmin();
+    }
+    match /papers/{paperId} {
+      allow read: if canReadNote();
+      allow write: if isAdmin();
+    }
+
+    // ---------- Questions ----------
+    // Single-document GET only, published questions only, signed-in users
+    // only. LIST queries are denied: bulk delivery goes through the
+    // getQuizQuestions callable (max 50, shuffled, server-side). See the
+    // header comment and docs/SECURITY.md.
+    match /questions/{questionId} {
+      allow get: if isAdmin()
+        || (isSignedIn() && isPublished());
+      allow list: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // ---------- Quiz attempts / test results ----------
+    // A student creates their own attempt and reads their own history.
+    // Attempts are append-only for students: no update/delete, so a score
+    // cannot be edited after submission. Admins may read all attempts.
+    match /attempts/{attemptId} {
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+      allow read: if isOwner(resource.data.userId) || isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------- Courses (marketplace) ----------
+    // Published courses are readable by any signed-in student (catalogue).
+    // Draft / unpublished courses are visible only to admins.
+    // Students NEVER write courses. Enrollment is via Functions only.
+    match /courses/{courseId} {
+      allow read: if isAdmin() || (isSignedIn() && isPublished());
+      allow write: if isAdmin();
+    }
+
+    // ---------- Enrollments ----------
+    // Created/updated ONLY by Cloud Functions (Admin SDK bypasses rules)
+    // after verified payment. Clients: read your own, nothing else.
+    // Enrollment doc id MUST be {userId}_{courseId} (see header).
+    match /enrollments/{enrollmentId} {
+      allow read: if isAdmin()
+        || (isSignedIn()
+            && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false; // Cloud Functions (Admin SDK) only.
+    }
+
+    // ---------- Payments ----------
+    // Created/updated ONLY by Cloud Functions after Razorpay verification.
+    // Students read only their own payment records. Never trust a
+    // client-written payment document.
+    match /payments/{paymentId} {
+      allow read: if isAdmin()
+        || (isSignedIn()
+            && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false; // Cloud Functions (Admin SDK) only.
+    }
+
+    // ---------- Announcements ----------
+    // Published announcements readable by signed-in students; admin only
+    // to manage.
+    match /announcements/{announcementId} {
+      allow read: if isAdmin() || (isSignedIn() && isPublished());
+      allow write: if isAdmin();
+    }
+
+    // ---------- Notifications (per-user inbox, written by Functions) ----------
+    match /notifications/{notificationId} {
+      allow read: if isAdmin()
+        || (isSignedIn()
+            && resource.data.userId == request.auth.uid);
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        // Students may only mark their own notification read/unread.
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']);
+      allow create, delete: if false; // Cloud Functions (Admin SDK) only.
+    }
+
+    // ---------- Admin-only operational collections ----------
+    match /adminConfig/{docId} {
+      allow read, write: if isAdmin();
+    }
+    // Audit log of admin actions (written by Functions / Admin SDK only).
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---------- Deny everything else by default ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

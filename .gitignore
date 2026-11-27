@@ -1,8 +1,41 @@
-node_modules
-.next
-out
+# Secrets & credentials — never commit these
+google-services.json
+GoogleService-Info.plist
+serviceAccountKey.json
+**/service-account*.json
 .env
-.env.local
-.env*.local
-*.log
+.env.*
+!.env.example
+functions/.env
+
+# Node / web
+node_modules/
+.next/
+out/
+dist/
+functions/lib/
+
+# Android
+android/.gradle/
+android/local.properties
+android/**/build/
+android/*.iml
+*.keystore
+*.jks
+android/app/*.apk
+android/app/*.aab
+
+# Firebase
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+.firebaserc
+
+# OS / editors
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
